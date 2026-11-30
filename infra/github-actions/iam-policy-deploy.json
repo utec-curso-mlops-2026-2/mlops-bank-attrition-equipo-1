@@ -1,3 +1,4 @@
+
 {
   "Version": "2012-10-17",
   "Statement": [
@@ -11,8 +12,13 @@
       "Sid": "PushImage",
       "Effect": "Allow",
       "Action": [
-        "ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
-        "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:DescribeImages",
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:InitiateLayerUpload",
+        "ecr:UploadLayerPart",
+        "ecr:CompleteLayerUpload",
+        "ecr:PutImage",
+        "ecr:BatchGetImage",
+        "ecr:DescribeImages",
         "ecr:GetDownloadUrlForLayer"
       ],
       "Resource": "arn:aws:ecr:us-east-1:654654589924:repository/equipo1-bank-attrition"
@@ -21,10 +27,16 @@
       "Sid": "DeployBatchPipeline",
       "Effect": "Allow",
       "Action": [
-        "sagemaker:CreateModel", "sagemaker:DescribeModel", "sagemaker:CreatePipeline",
-        "sagemaker:UpdatePipeline", "sagemaker:DescribePipeline", "sagemaker:StartPipelineExecution",
-        "sagemaker:DescribePipelineExecution", "sagemaker:ListPipelineExecutionSteps",
-        "sagemaker:ListPipelineExecutions", "sagemaker:AddTags"
+        "sagemaker:CreateModel",
+        "sagemaker:DescribeModel",
+        "sagemaker:CreatePipeline",
+        "sagemaker:UpdatePipeline",
+        "sagemaker:DescribePipeline",
+        "sagemaker:StartPipelineExecution",
+        "sagemaker:DescribePipelineExecution",
+        "sagemaker:ListPipelineExecutionSteps",
+        "sagemaker:ListPipelineExecutions",
+        "sagemaker:AddTags"
       ],
       "Resource": [
         "arn:aws:sagemaker:us-east-1:654654589924:model/equipo1-bank-attrition-*",
@@ -35,7 +47,11 @@
     {
       "Sid": "MonthlySchedule",
       "Effect": "Allow",
-      "Action": ["scheduler:GetSchedule", "scheduler:CreateSchedule", "scheduler:UpdateSchedule"],
+      "Action": [
+        "scheduler:GetSchedule",
+        "scheduler:CreateSchedule",
+        "scheduler:UpdateSchedule"
+      ],
       "Resource": "arn:aws:scheduler:us-east-1:654654589924:schedule/default/equipo1-batch-*"
     },
     {
@@ -46,6 +62,28 @@
         "arn:aws:iam::654654589924:role/equipo1-sagemaker-execution-role",
         "arn:aws:iam::654654589924:role/equipo1-scheduler-batch-role"
       ]
+    },
+    {
+      "Sid": "DeployOnlineEndpointConfig",
+      "Effect": "Allow",
+      "Action": [
+        "sagemaker:CreateEndpointConfig",
+        "sagemaker:DescribeEndpointConfig",
+        "sagemaker:DeleteEndpointConfig"
+      ],
+      "Resource": "arn:aws:sagemaker:us-east-1:654654589924:endpoint-config/equipo1-bank-attrition-online*"
+    },
+    {
+      "Sid": "DeployOnlineEndpoint",
+      "Effect": "Allow",
+      "Action": [
+        "sagemaker:CreateEndpoint",
+        "sagemaker:UpdateEndpoint",
+        "sagemaker:DescribeEndpoint",
+        "sagemaker:InvokeEndpoint",
+        "sagemaker:DeleteEndpoint"
+      ],
+      "Resource": "arn:aws:sagemaker:us-east-1:654654589924:endpoint/equipo1-bank-attrition-online*"
     }
   ]
 }

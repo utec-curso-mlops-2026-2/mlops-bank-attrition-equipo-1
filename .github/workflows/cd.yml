@@ -1,24 +1,28 @@
 name: Despliegue (R6 CD)
 
-# Al integrar a master: pruebas -> imagen Docker en ECR -> SageMaker Model + Pipeline batch + schedule mensual
-# (R7) -> prueba posterior: una ejecución del pipeline completo (preparar -> Batch Transform -> publicar).
-# También se puede lanzar a mano (Actions -> Despliegue -> Run workflow) para redesplegar o probar una rama.
+# R7: imagen ECR -> SageMaker Batch Pipeline + Scheduler; prueba batch opcional.
+# R8: comprobar endpoint y probar API. Crear endpoint solo bajo solicitud manual.
+# IMPORTANTE: aws_online.py utiliza un Model fijo y no actualiza endpoints existentes.
 on:
   push:
     branches: [master]
   workflow_dispatch:
     inputs:
       run_batch:
-        description: Ejecutar el pipeline batch después de desplegar (prueba posterior)
+        description: Ejecutar una prueba completa de batch tras el despliegue
         type: boolean
         default: true
+      deploy_online:
+        description: Crear endpoint online si no existe (recurso facturable)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: cd-production
-  cancel-in-progress: false   # nunca cortar un despliegue a medias
+  cancel-in-progress: false
 
 env:
   PYTHONUTF8: "1"
@@ -26,7 +30,7 @@ env:
 
 defaults:
   run:
-    shell: bash   # bash explícito = -eo pipefail: un fallo antes de `| tee` detiene el paso
+    shell: bash
 
 jobs:
   tests:
@@ -56,7 +60,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write   # OIDC: credenciales temporales de AWS, sin claves guardadas
+      id-token: write
     outputs:
       image_uri: ${{ steps.push.outputs.image_uri }}
     steps:
@@ -81,14 +85,13 @@ jobs:
             echo "La imagen $TAG ya existe en ECR: se reutiliza."
           else
             aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
-            # SageMaker solo acepta manifiestos Docker v2: sin atestaciones ni media types OCI.
             docker buildx build --provenance=false --sbom=false --build-arg GIT_COMMIT="$TAG" \
               --output "type=image,name=$registry/$REPOSITORY:$TAG,push=true,oci-mediatypes=false" .
           fi
           media=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" \
             --query 'imageDetails[0].imageManifestMediaType' --output text)
           if [ "$media" != "application/vnd.docker.distribution.manifest.v2+json" ]; then
-            echo "::error::La imagen $TAG tiene manifiesto $media; SageMaker requiere Docker v2. Cree un commit nuevo."
+            echo "::error::La imagen $TAG tiene manifiesto $media; SageMaker requiere Docker v2."
             exit 1
           fi
           digest=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" \
@@ -151,3 +154,102 @@ jobs:
             echo '```json'; cat outputs-run.json; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           test "$(jq -r .status outputs-run.json)" = "Succeeded"
+
+  online:
+    name: R8 - Verificar endpoint y prueba online
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e .
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-online-${{ github.run_id }}
+      - name: Consultar o crear endpoint solo con autorización manual
+        id: check
+        env:
+          DEPLOY_ONLINE: ${{ inputs.deploy_online || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python -m bank_attrition.aws_online status | tee online-status.json
+          state=$(python -c 'import json; print(json.load(open("online-status.json"))["status"])')
+          if [ "$state" = "NotFound" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DEPLOY_ONLINE" = "true" ]; then
+              python -m bank_attrition.aws_online plan
+              python -m bank_attrition.aws_online deploy
+              state="Creating"
+            else
+              echo "El endpoint no existe: no se crea automáticamente."
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if [ "$state" = "Creating" ] || [ "$state" = "Updating" ]; then
+            aws sagemaker wait endpoint-in-service --endpoint-name equipo1-bank-attrition-online
+            state="InService"
+          fi
+          if [ "$state" != "InService" ]; then
+            echo "::error::Estado no apto para probar: $state"
+            exit 1
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Prueba online valida (HTTP 200)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          python -m bank_attrition.aws_online invoke --file examples/request.json | tee online-valid.json
+          python - <<'PY'
+          import json
+          r = json.load(open('online-valid.json', encoding='utf-8'))
+          assert r['http_status'] == 200, r
+          p = r['prediccion']
+          assert 0 <= p['probabilidad_fuga'] <= 1, p
+          assert p['modelo_alias'] == 'champion', p
+          print('Inferencia online valida: OK')
+          PY
+      - name: Prueba online invalida (HTTP 422)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          python -m bank_attrition.aws_online invoke --file examples/request_invalido.json | tee online-invalid.json
+          python - <<'PY'
+          import json
+          r = json.load(open('online-invalid.json', encoding='utf-8'))
+          assert r['http_status'] == 422, r
+          assert r['prediccion']['error'] == 'entrada_invalida', r
+          print('Validacion de entrada online: OK')
+          PY
+      - name: Resumen R8
+        if: always()
+        run: |
+          {
+            echo '### R8 Online'
+            if [ -f online-status.json ]; then
+              echo 'Estado inicial:'
+              echo '```json'; cat online-status.json; echo '```'
+            fi
+            if [ -f online-valid.json ]; then
+              echo 'Solicitud valida:'
+              echo '```json'; cat online-valid.json; echo '```'
+            fi
+            if [ -f online-invalid.json ]; then
+              echo 'Solicitud invalida:'
+              echo '```json'; cat online-invalid.json; echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
