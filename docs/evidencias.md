@@ -1,15 +1,32 @@
+
 # Evidencias
 
-Enlaces verificables por requerimiento. Las fechas están en UTC. El servidor MLflow es `http://50.16.69.79:5000`
-(usuario y contraseña en SSM).
+Enlaces verificables por requerimiento. Las fechas están en UTC. El servidor MLflow es `http://50.16.69.79:5000` (usuario y contraseña en SSM).
 
 ## R6 · CI/CD
+
 | Evidencia | Enlace / identificador |
 |---|---|
 | Entrenamiento automatizado (`train.yml`): tests → train (OIDC, S3, MLflow remoto, Registry) → smoke-score | [run 45338045572](https://github.com/utec-curso-mlops-2026-2/mlops-bank-attrition-equipo-1/actions/runs/45338045572), que registró la v2 como `challenger` |
-| CD (`cd.yml`): tests → imagen en ECR → Model + Pipeline + schedule → ejecución completa del pipeline | [run 45407955766](https://github.com/utec-curso-mlops-2026-2/mlops-bank-attrition-equipo-1/actions/runs/45407955766) (24/11/2026, lanzado a mano desde `feature/batch-transform`) |
+| CD batch (`cd.yml`): tests → imagen en ECR → Model + Pipeline + schedule → ejecución completa del pipeline | [run 45407955766](https://github.com/utec-curso-mlops-2026-2/mlops-bank-attrition-equipo-1/actions/runs/45407955766) (24/11/2026, lanzado manualmente desde `feature/batch-transform`) |
+| **CD final desde `master` (R6/R7/R8)**: tests → imagen Docker en ECR → despliegue batch y online → pruebas posteriores | **[run 46728915478](https://github.com/utec-curso-mlops-2026-2/mlops-bank-attrition-equipo-1/actions/runs/46728915478)** — ejecución exitosa con los cinco jobs aprobados |
+
+### Validación final del CD
+
+Tras la integración a `master`, el workflow `cd.yml` completó exitosamente los cinco jobs.
+
+| Job | Resultado |
+|---|---|
+| Lint y pruebas | Success |
+| Imagen en ECR | Success |
+| Desplegar batch (SageMaker Pipeline + Scheduler) | Success |
+| Prueba posterior batch | Success |
+| R8 - Desplegar y probar endpoint online | Success |
+
+La ejecución confirma la integración automatizada de R7 y R8, incluyendo la publicación de la imagen Docker, el despliegue batch y la actualización del endpoint online mediante GitHub Actions.
 
 ## R7 · Inferencia batch en AWS (SageMaker Batch Transform)
+
 **Ejecución manual** (la prueba posterior del CD), `i7b7vqvjti2u`, del 24/11/2026: **Succeeded**.
 
 | Paso | Job | Resultado |
@@ -24,10 +41,10 @@ Enlaces verificables por requerimiento. Las fechas están en UTC. El servidor ML
 - **Logs**: CloudWatch `/aws/sagemaker/ProcessingJobs` y `/aws/sagemaker/TransformJobs`, con streams `pipelines-i7b7vqvjti2u-*`.
 
 **Ejecución automática** con EventBridge Scheduler: `489clq7fmntx`, del 24/11/2026, **Succeeded**.
+
 - La disparó el schedule de una sola vez `equipo1-batch-mensual-evidencia-202611241413`, a las 14:13 UTC.
 - Duró de 14:13:08 a 14:21:38 UTC, unos 8,5 minutos.
-- SageMaker registra como creador a `assumed-role/equipo1-scheduler-batch-role`: **la inició el Scheduler, no una
-  persona ni el CD**.
+- SageMaker registra como creador a `assumed-role/equipo1-scheduler-batch-role`: **la inició el Scheduler, no una persona ni el CD**.
 - Los tres pasos terminaron en `Succeeded`: `pipelines-489clq7fmntx-PrepararFeatures-zgGFUzxSeG`,
   `pipelines-489clq7fmntx-ScorearTransform-alyFRLkM6O` y `pipelines-489clq7fmntx-PublicarScoresDrift-kOANrylXVt`.
 - Escribió el mismo CSV del día (`scores_202408_20261124_v1.csv`). El bucket tiene versionado, así que las dos
@@ -36,8 +53,7 @@ Enlaces verificables por requerimiento. Las fechas están en UTC. El servidor ML
 - La programación recurrente es el schedule `equipo1-batch-mensual`: `cron(0 6 1 * ? *)`, America/Lima, estado
   `ENABLED`.
 
-
-## R8 — Validación de inferencia online y latencia
+## R8 · Validación de inferencia online y latencia
 
 ### 1. Despliegue del endpoint
 
@@ -46,6 +62,8 @@ Se implementó un endpoint de inferencia online mediante Amazon SageMaker Server
 El endpoint utiliza el modelo `bank-attrition-churn`, registrado en MLflow, con el alias `champion` y la versión `1`.
 
 **Estado del endpoint:** `InService`.
+
+El despliegue automatizado fue validado mediante el [run 46728915478](https://github.com/utec-curso-mlops-2026-2/mlops-bank-attrition-equipo-1/actions/runs/46728915478), que completó correctamente el job de creación o actualización y prueba del endpoint online.
 
 ### 2. Validación funcional
 
@@ -108,9 +126,9 @@ El percentil P95 se calculó mediante el método de rango más cercano.
 
 La primera solicitud presentó una latencia de aproximadamente 20.89 segundos, significativamente superior al promedio de 221.16 milisegundos registrado en las 10 solicitudes posteriores.
 
-Este comportamiento es consistente con un posible arranque en frío (*cold start*) de SageMaker Serverless, durante el cual AWS puede necesitar iniciar el entorno de ejecución y cargar el modelo.
+Este comportamiento es consistente con un arranque en frío (*cold start*) de SageMaker Serverless, durante el cual AWS puede necesitar iniciar el entorno de ejecución y cargar el modelo.
 
-Sin embargo, se requiere revisar las métricas de CloudWatch para confirmar esta hipótesis.
+Las métricas de Amazon CloudWatch confirmaron la presencia de arranques en frío, con un `ModelSetupTime` máximo de 20,147.80 ms y un `OverheadLatency` máximo de 20,619.61 ms.
 
 Las solicitudes posteriores presentaron tiempos de respuesta entre 207.24 y 289.29 milisegundos.
 
@@ -123,10 +141,8 @@ Es importante precisar que estas mediciones representan la latencia extremo a ex
 - Las solicitudes inválidas son rechazadas mediante HTTP 422, con mensajes descriptivos.
 - Las 11 solicitudes de la prueba de latencia fueron exitosas.
 - La latencia promedio de las 10 solicitudes posteriores fue de 221.16 ms.
-- Se observó una latencia inicial elevada, compatible con un posible cold start.
-- Los resultados son preliminares debido al tamaño reducido de la muestra y a que no se realizaron pruebas de concurrencia.
-- Se recomienda complementar la evaluación con las métricas `ModelLatency` y `OverheadLatency` de Amazon CloudWatch.
-
+- Se confirmó la presencia de arranques en frío mediante Amazon CloudWatch.
+- Los resultados constituyen una referencia inicial de rendimiento; no se realizaron pruebas de concurrencia.
 
 ### 6. Validación de métricas con Amazon CloudWatch
 
@@ -173,9 +189,10 @@ Las solicitudes consecutivas posteriores presentan una latencia considerablement
 
 Esta evidencia permite caracterizar el rendimiento inicial del servicio y establecer una referencia para futuras mejoras de infraestructura y monitoreo.
 
-
 ## R9 · Data drift (paso del batch)
+
 Reporte `monitoring/202408/drift_202408_20261124_v1.json`:
+
 - PSI del score: **0,0007, estable**.
 - 58 variables: todas estables. La de mayor PSI es `NRO_ENTID_SSFF_MENOS2`, con 0,0008.
 - Lectura: el dataset de aplicación (OOT) y el de entrenamiento tienen el **mismo corte**, 202408 (ver la corrección

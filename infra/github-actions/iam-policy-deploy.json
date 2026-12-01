@@ -69,7 +69,10 @@
       "Action": [
         "sagemaker:CreateEndpointConfig",
         "sagemaker:DescribeEndpointConfig",
-        "sagemaker:DeleteEndpointConfig"
+        "sagemaker:DeleteEndpointConfig",
+        "sagemaker:AddTags",
+        "sagemaker:CreateEndpoint",
+        "sagemaker:UpdateEndpoint"
       ],
       "Resource": "arn:aws:sagemaker:us-east-1:654654589924:endpoint-config/equipo1-bank-attrition-online*"
     },
@@ -81,7 +84,8 @@
         "sagemaker:UpdateEndpoint",
         "sagemaker:DescribeEndpoint",
         "sagemaker:InvokeEndpoint",
-        "sagemaker:DeleteEndpoint"
+        "sagemaker:DeleteEndpoint",
+        "sagemaker:AddTags"
       ],
       "Resource": "arn:aws:sagemaker:us-east-1:654654589924:endpoint/equipo1-bank-attrition-online*"
     }
