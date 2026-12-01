@@ -1,0 +1,113 @@
+# Configuración del pipeline de entrenamiento (R2). Nada de esto vive en el código.
+# Las rutas relativas se resuelven desde la raíz del repo.
+
+project:
+  random_seed: 42
+  author: ${USER_NAME}          # variable de entorno USER_NAME (si no existe usa $USER o "unknown")
+
+data:
+  # source: "local" lee de data/raw/<release>/ ; "s3" descarga s3://<bucket>/<prefix>/<release>/ a data/raw/<release>/
+  # Se elige con la variable de entorno MLOPS_DATA_SOURCE (local | s3); sin variable usa "local".
+  source: ${MLOPS_DATA_SOURCE}
+  release: "202408"            # versión (fecha de corte) de los datos crudos -> raw/<yyyymm>/
+  local_dir: data/raw
+  s3_bucket: ${MLOPS_DATA_BUCKET}
+  s3_prefix: raw
+  # Corrección de calidad de datos (ver docs/contrato_datos.md): en el train, CODMES=201208 es un error de
+  # codificación de 202408 (mes de referencia). Se aplica a clientes y requerimientos de AMBAS particiones.
+  codmes_corrections:
+    201208: 202408
+  # Filas de requerimientos idénticas: se conservan (no hay id de requerimiento para distinguir duplicados de reclamos
+  # repetidos; el impacto en el modelo es nulo, ver docs/eda_calidad_datos.md). Poner true para eliminarlas.
+  drop_duplicate_requirements: false
+  files:
+    train_clientes: train_clientes_sample.csv
+    train_requerimientos: train_requerimientos_sample.csv
+    oot_clientes: oot_clientes_sample.csv
+    oot_requerimientos: oot_requerimientos_sample.csv
+  # Archivos de referencia: el pipeline no los lee, pero el manifiesto (docs/manifiesto_datos.json) los versiona.
+  reference_files:
+    diccionario: diccionario_datos.xlsx
+
+schema:
+  id_col: ID_CORRELATIVO
+  period_col: CODMES            # formato yyyymm; es el corte de cada cliente
+  target_col: ATTRITION
+  # columnas de clientes que NO son predictores (se ajustan tras revisar el diccionario)
+  drop_cols: []
+  # columnas de requerimientos
+  req_period_col: CODMES
+  req_numeric_cols: []          # requerimientos no traen columnas numéricas
+  req_categorical_cols: [TIPO_REQUERIMIENTO2, DICTAMEN]   # PRODUCTO/SUBMOTIVO (22/81 niveles) quedan fuera por ser muy dispersos
+  # Rangos ordenados (Rango_SDO_03, Rang_ingreso_05, "Cero" = 0): se convierten a número ordinal
+  ordinal_cols: [RANG_INGRESO, RANG_SDO_PASIVO_MENOS0, RANG_NRO_PRODUCTOS_MENOS0]
+
+features:
+  window_months: 6              # los requerimientos cubren mes -5 a 0 (6 meses, incluye el corte)
+  min_category_count: 20        # categorías de requerimientos con menos casos se agrupan en "otros"
+  max_categories_per_col: 10
+
+split:
+  test_size: 0.30
+  stratify: true
+
+models:
+  logistic_regression:
+    C: 0.5
+    max_iter: 500
+    class_weight: balanced
+  random_forest:
+    n_estimators: 300
+    max_depth: 8
+    min_samples_leaf: 50
+    class_weight: balanced_subsample
+    n_jobs: -1
+  hist_gradient_boosting:
+    max_depth: 4
+    learning_rate: 0.05
+    max_iter: 300
+    l2_regularization: 1.0
+
+selection:
+  cv_folds: 5
+  criterion: cv_auc_mean        # métrica sobre train (CV) usada para elegir; test solo se reporta
+  top_fractions: [0.10, 0.20]   # para lift y % de fugas capturadas
+
+mlflow:
+  tracking_uri: ${MLFLOW_TRACKING_URI}      # servidor remoto compartido; si no existe usa sqlite local (solo desarrollo)
+  fallback_tracking_uri: sqlite:///mlflow_local.db
+  experiment_name: ${MLFLOW_EXPERIMENT_NAME}
+  registered_model_name: bank-attrition-churn
+
+registry:
+  # Gate de validación: el modelo solo se promueve si cumple TODO.
+  # Calibrados con el EDA (modelo base: AUC≈0,85, KS≈0,55, captura top 20 %≈0,64) dejando margen.
+  min_test_auc: 0.80
+  min_test_ks: 0.45
+  min_capture_top20: 0.55
+  champion_alias: champion
+  challenger_alias: challenger
+
+scoring:
+  # Scoreo batch del dataset de aplicación (OOT): python -m bank_attrition.score (núcleo de R7).
+  alias: champion               # el modelo SIEMPRE se carga del Registry por alias
+  local_dir: outputs/scores     # copia local: outputs/scores/<yyyymm>/ (ignorada por Git)
+  upload_to_s3: true            # sube a s3://<data.s3_bucket>/<s3_prefix>/<yyyymm>/ (--no-upload para omitir)
+  s3_prefix: scores
+  # Deciles relativos (1 = menor riesgo, 10 = mayor). Cada segmento empieza en el decil indicado.
+  segments:
+    Alto: 9                     # deciles 9-10: top 20 % (captura ≈ 63 % de las fugas en test)
+    Medio: 6                    # deciles 6-8
+    Bajo: 1                     # deciles 1-5
+
+batch:
+  # Inferencia batch en AWS (R7): SageMaker Pipeline preparar -> Batch Transform -> publicar (bank_attrition.batch).
+  s3_prefix: batch              # intermedios: s3://<bucket>/batch/<yyyymm>/<ejecucion>/{input,output}/ + manifest.json
+  input_file: registros.jsonl   # una línea JSON por cliente (Batch Transform parte la entrada por líneas)
+
+monitoring:
+  # Data drift (R9): PSI por variable y del score, población de aplicación vs. entrenamiento.
+  s3_prefix: monitoring         # s3://<bucket>/monitoring/<yyyymm>/drift_<yyyymm>_<yyyymmdd>_v<version>.{csv,json}
+  psi_bins: 10                  # bins por cuantiles de la referencia (numéricas)
+  psi_alert: 0.10               # semáforo del curso: < 0,10 estable; 0,10-0,25 alerta; > 0,25 crítico
+  psi_critical: 0.25

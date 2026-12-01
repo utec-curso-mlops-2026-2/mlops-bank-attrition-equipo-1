@@ -1,20 +1,288 @@
-name: Despliegue pendiente de implementar
+name: Despliegue (R6 CD)
 
-# Al completar la solución, integrar el disparador de master solicitado en R6.
-# Antes: CI y validación del modelo. Después: prueba de inferencia y evidencia.
-# La plantilla no despliega ni crea recursos de AWS.
+# R7: imagen ECR -> SageMaker Batch Pipeline + Scheduler; prueba batch opcional.
+# R8: en push a master, crear o actualizar endpoint con la imagen del commit; probar API.
+# Despliegue manual opt-in; configuraciones inmutables por commit y modelo compartido con R7.
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      run_batch:
+        description: Ejecutar una prueba completa de batch tras el despliegue
+        type: boolean
+        default: true
+      deploy_online:
+        description: Crear o actualizar endpoint online en ejecuciones manuales (recurso facturable)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  pending:
+  tests:
+    name: Lint y pruebas
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 15
     steps:
-      - name: Explicar implementación pendiente
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m ruff check .
+      - run: python -m pytest -q -p no:warnings
+
+  image:
+    name: Imagen en ECR
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_uri: ${{ steps.push.outputs.image_uri }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-image-${{ github.run_id }}
+      - name: Construir y publicar (etiqueta = commit, inmutable)
+        id: push
+        env:
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          TAG: ${{ github.sha }}
         run: |
-          echo '::error::Implementar verificaciones, despliegue AWS y prueba posterior antes de habilitar CD.'
-          exit 1
+          account=$(aws sts get-caller-identity --query Account --output text)
+          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "La imagen $TAG ya existe en ECR: se reutiliza."
+          else
+            aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+            docker buildx build --provenance=false --sbom=false --build-arg GIT_COMMIT="$TAG" \
+              --output "type=image,name=$registry/$REPOSITORY:$TAG,push=true,oci-mediatypes=false" .
+          fi
+          media=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" \
+            --query 'imageDetails[0].imageManifestMediaType' --output text)
+          if [ "$media" != "application/vnd.docker.distribution.manifest.v2+json" ]; then
+            echo "::error::La imagen $TAG tiene manifiesto $media; SageMaker requiere Docker v2."
+            exit 1
+          fi
+          digest=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          echo "image_uri=$registry/$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+          echo "### Imagen" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$registry/$REPOSITORY:$TAG\` → \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-batch:
+    name: Desplegar batch (SageMaker Pipeline + Scheduler)
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SAGEMAKER_ROLE_ARN: ${{ vars.SAGEMAKER_ROLE_ARN }}
+      SCHEDULER_ROLE_ARN: ${{ vars.SCHEDULER_ROLE_ARN }}
+      MLOPS_DATA_BUCKET: ${{ vars.MLOPS_DATA_BUCKET }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+      MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e .
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-batch-${{ github.run_id }}
+      - name: Model + Pipeline + schedule mensual
+        env:
+          IMAGE_URI: ${{ needs.image.outputs.image_uri }}
+        run: |
+          python -m bank_attrition.aws_batch deploy --image-uri "$IMAGE_URI" --git-sha "$GITHUB_SHA" \
+            | tee outputs-deploy.json
+          {
+            echo "### Batch desplegado"
+            echo '```json'; cat outputs-deploy.json; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  test-batch:
+    name: Prueba posterior batch
+    needs: deploy-batch
+    if: github.event_name == 'push' || inputs.run_batch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SAGEMAKER_ROLE_ARN: ${{ vars.SAGEMAKER_ROLE_ARN }}
+      MLOPS_DATA_BUCKET: ${{ vars.MLOPS_DATA_BUCKET }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+      MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e .
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-test-batch-${{ github.run_id }}
+      - name: Prueba posterior (pipeline completo)
+        run: |
+          python -m bank_attrition.aws_batch run --wait | tee outputs-run.json
+          {
+            echo "### Ejecución del pipeline batch"
+            echo '```json'; cat outputs-run.json; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$(jq -r .status outputs-run.json)" = "Succeeded"
+
+  online:
+    name: R8 - Desplegar y probar endpoint online
+    needs: [image, deploy-batch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SAGEMAKER_ROLE_ARN: ${{ vars.SAGEMAKER_ROLE_ARN }}
+      MLOPS_DATA_BUCKET: ${{ vars.MLOPS_DATA_BUCKET }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+      MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e .
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-online-${{ github.run_id }}
+      - name: Desplegar o actualizar endpoint R8
+        id: check
+        env:
+          IMAGE_URI: ${{ needs.image.outputs.image_uri }}
+          DEPLOY_ONLINE: ${{ inputs.deploy_online || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # Push a master: CD online obligatorio. Manual: solo desplegar con opt-in.
+          if [ "$EVENT_NAME" = "push" ] || [ "$DEPLOY_ONLINE" = "true" ]; then
+            python -m bank_attrition.aws_online plan-version --image-uri "$IMAGE_URI" --git-sha "$GITHUB_SHA" \
+              | tee online-plan.json
+            python -m bank_attrition.aws_online deploy-version --image-uri "$IMAGE_URI" --git-sha "$GITHUB_SHA" \
+              | tee online-deploy.json
+            aws sagemaker wait endpoint-in-service --endpoint-name equipo1-bank-attrition-online
+          else
+            echo 'Ejecucion manual sin despliegue: se verifica el endpoint actual.'
+          fi
+          python -m bank_attrition.aws_online status | tee online-status.json
+          test "$(jq -r .status online-status.json)" = "InService"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Prueba online valida (HTTP 200)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          python -m bank_attrition.aws_online invoke --file examples/request.json | tee online-valid.json
+          python - <<'PY'
+          import json
+          r = json.load(open('online-valid.json', encoding='utf-8'))
+          assert r['http_status'] == 200, r
+          p = r['prediccion']
+          assert 0 <= p['probabilidad_fuga'] <= 1, p
+          assert p['modelo_alias'] == 'champion', p
+          print('Inferencia online valida: OK')
+          PY
+      - name: Prueba online invalida (HTTP 422)
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          python -m bank_attrition.aws_online invoke --file examples/request_invalido.json | tee online-invalid.json
+          python - <<'PY'
+          import json
+          r = json.load(open('online-invalid.json', encoding='utf-8'))
+          assert r['http_status'] == 422, r
+          assert r['prediccion']['error'] == 'entrada_invalida', r
+          print('Validacion de entrada online: OK')
+          PY
+      - name: Resumen R8
+        if: always()
+        run: |
+          {
+            echo '### R8 Online'
+            if [ -f online-status.json ]; then
+              echo 'Estado inicial:'
+              echo '```json'; cat online-status.json; echo '```'
+            fi
+            if [ -f online-valid.json ]; then
+              echo 'Solicitud valida:'
+              echo '```json'; cat online-valid.json; echo '```'
+            fi
+            if [ -f online-invalid.json ]; then
+              echo 'Solicitud invalida:'
+              echo '```json'; cat online-invalid.json; echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
