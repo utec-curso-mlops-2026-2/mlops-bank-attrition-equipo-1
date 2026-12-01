@@ -1,12 +1,15 @@
 """R8: despliegue controlado de inferencia online con SageMaker Serverless.
 
-Usa un SageMaker Model del Equipo 1 que ya exista. No crea modelos, imágenes ni roles.
+El despliegue inicial reutiliza un SageMaker Model existente.
+El despliegue versionado crea o reutiliza el Model de R7; no crea imágenes ni roles.
 
 Ejemplos:
     python -m bank_attrition.aws_online plan
     python -m bank_attrition.aws_online deploy
     python -m bank_attrition.aws_online status
     python -m bank_attrition.aws_online invoke --file examples/request.json
+    python -m bank_attrition.aws_online deploy-version --image-uri <ecr@sha256:...> --git-sha <sha>
+    python -m bank_attrition.aws_online plan-version --image-uri <ecr@sha256:...> --git-sha <sha>
     python -m bank_attrition.aws_online delete --confirm equipo1-bank-attrition-online
 
 La operación deploy crea recursos facturables: revisar el plan antes de ejecutarla.
@@ -120,6 +123,85 @@ def status(sm):
     }
 
 
+
+def version_config_name(git_sha: str) -> str:
+    """Una configuración Serverless inmutable por commit e infraestructura."""
+    if len(git_sha) < 12 or any(c not in "0123456789abcdefABCDEF" for c in git_sha):
+        raise ValueError("--git-sha debe ser un SHA hexadecimal de al menos 12 caracteres")
+    return f"{ENDPOINT}-{git_sha[:12].lower()}-{MEMORY_MB}"
+
+
+def version_plan(sm, image_uri: str, git_sha: str, settings: dict) -> dict:
+    """Plan sin escrituras AWS; utiliza el mismo nombre de Model que R7."""
+    from .aws_batch import model_name_for
+
+    if "@sha256:" not in image_uri or "equipo1-bank-attrition" not in image_uri:
+        raise ValueError("La imagen debe ser la URI de ECR del Equipo 1 fijada por digest sha256")
+    name = model_name_for(settings, git_sha)
+    configuration = version_config_name(git_sha)
+    model = _describe_or_none(sm, "describe_model", "ModelName", name)
+    if model is not None and model.get("PrimaryContainer", {}).get("Image") != image_uri:
+        raise RuntimeError(f"Model {name} tiene otra imagen; revisión manual obligatoria")
+    config = _describe_or_none(sm, "describe_endpoint_config", "EndpointConfigName", configuration)
+    variant = {**_expected_variant(), "ModelName": name}
+    if config is not None:
+        variants = config.get("ProductionVariants", [])
+        if len(variants) != 1 or any(variants[0].get(k) != v for k, v in variant.items()):
+            raise RuntimeError(f"EndpointConfig {configuration} tiene valores distintos; revisión manual obligatoria")
+    current = status(sm)
+    if current["status"] not in ("NotFound", "InService"):
+        raise RuntimeError(f"Endpoint en estado {current['status']}; no desplegar mientras cambia de estado")
+    operation = ("crear" if current["status"] == "NotFound" else
+                 "sin_cambios" if current["configuracion"] == configuration else "actualizar")
+    return {
+        "endpoint": ENDPOINT,
+        "modelo": name,
+        "imagen": image_uri,
+        "configuracion": configuration,
+        "estado_actual": current["status"],
+        "configuracion_actual": current.get("configuracion"),
+        "operacion": operation,
+        "modelo_existe": model is not None,
+        "configuracion_existe": config is not None,
+        "memoria_mb": MEMORY_MB,
+        "concurrencia_maxima": MAX_CONCURRENCY,
+    }
+
+
+def deploy_version(sm, image_uri: str, git_sha: str, settings: dict) -> dict:
+    """Crea o actualiza el endpoint; conserva sus configuraciones previas."""
+    from .aws_batch import ensure_model
+
+    desired = version_plan(sm, image_uri, git_sha, settings)
+    if desired["operacion"] == "sin_cambios":
+        return {**desired, "estado": "InService"}
+
+    # Compartimos exactamente el SageMaker Model que despliega el batch (R7).
+    model = ensure_model(sm, settings, image_uri, git_sha)
+    if model != desired["modelo"]:
+        raise RuntimeError("El nombre de Model producido por R7 no coincide con lo previsto")
+    if not desired["configuracion_existe"]:
+        sm.create_endpoint_config(
+            EndpointConfigName=desired["configuracion"],
+            ProductionVariants=[{**_expected_variant(), "ModelName": model}],
+            Tags=[{"Key": "project", "Value": "equipo1-bank-attrition"},
+                  {"Key": "component", "Value": "R8-online"},
+                  {"Key": "git_sha", "Value": git_sha}],
+        )
+    sm.describe_endpoint_config(EndpointConfigName=desired["configuracion"])
+    if desired["operacion"] == "crear":
+        sm.create_endpoint(
+            EndpointName=ENDPOINT,
+            EndpointConfigName=desired["configuracion"],
+            Tags=[{"Key": "project", "Value": "equipo1-bank-attrition"},
+                  {"Key": "component", "Value": "R8-online"}],
+        )
+        new_status = "Creating"
+    else:
+        sm.update_endpoint(EndpointName=ENDPOINT, EndpointConfigName=desired["configuracion"])
+        new_status = "Updating"
+    return {**desired, "estado": new_status}
+
 def _model_error_response(exc: ClientError) -> dict | None:
     """Recupera un error HTTP 4xx devuelto por nuestro contenedor tras el proxy de SageMaker.
 
@@ -205,6 +287,10 @@ def main(argv: list[str] | None = None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("plan", help="Muestra recursos y configuración sin modificar AWS")
     sub.add_parser("deploy", help="Crea EndpointConfig y endpoint; genera costos")
+    for command in ("plan-version", "deploy-version"):
+        parser_version = sub.add_parser(command, help="Despliegue versionado de R8 usando el Model de R7")
+        parser_version.add_argument("--image-uri", required=True)
+        parser_version.add_argument("--git-sha", required=True)
     sub.add_parser("status", help="Consulta el endpoint, sin modificar AWS")
     inv = sub.add_parser("invoke", help="Envía un JSON al endpoint activo")
     inv.add_argument("--file", default="examples/request.json")
@@ -216,6 +302,14 @@ def main(argv: list[str] | None = None):
         output = plan(sm)
     elif args.cmd == "deploy":
         output = deploy(sm)
+    elif args.cmd in ("plan-version", "deploy-version"):
+        from .aws_batch import settings as batch_settings
+
+        cfg = batch_settings()
+        if args.cmd == "plan-version":
+            output = version_plan(sm, args.image_uri, args.git_sha, cfg)
+        else:
+            output = deploy_version(sm, args.image_uri, args.git_sha, cfg)
     elif args.cmd == "status":
         output = status(sm)
     elif args.cmd == "invoke":

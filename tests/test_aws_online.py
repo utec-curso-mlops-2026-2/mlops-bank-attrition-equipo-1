@@ -105,3 +105,54 @@ def test_invoke_does_not_hide_server_errors(tmp_path, monkeypatch, sm):
     }, "InvokeEndpoint")
     with pytest.raises(ClientError):
         aws_online.invoke(sm, runtime, str(request))
+
+
+def test_version_plan_does_not_write(monkeypatch, sm):
+    monkeypatch.setattr(aws_online, "_describe_or_none", lambda *args: None)
+    monkeypatch.setattr(aws_online, "status", lambda _: {"status": "NotFound"})
+    cfg = {"model_prefix": "equipo1-bank-attrition"}
+    sha = "a" * 40
+    result = aws_online.version_plan(sm, "repo/equipo1-bank-attrition@sha256:abcd", sha, cfg)
+    assert result["operacion"] == "crear"
+    assert result["modelo"] == "equipo1-bank-attrition-aaaaaaaaaaaa"
+    sm.create_model.assert_not_called()
+    sm.create_endpoint_config.assert_not_called()
+
+
+def test_version_deploy_does_not_change_existing_version(monkeypatch, sm):
+    monkeypatch.setattr(aws_online, "version_plan", lambda *args: {
+        "operacion": "sin_cambios", "configuracion": "cfg",
+    })
+    result = aws_online.deploy_version(sm, "image", "a" * 40, {})
+    assert result["estado"] == "InService"
+    sm.create_endpoint.assert_not_called()
+    sm.update_endpoint.assert_not_called()
+
+
+def test_version_deploy_updates_endpoint(monkeypatch, sm):
+    model = "equipo1-bank-attrition-aaaaaaaaaaaa"
+    monkeypatch.setattr(aws_online, "version_plan", lambda *args: {
+        "operacion": "actualizar", "modelo": model, "configuracion": "online-config",
+        "configuracion_existe": False,
+    })
+    monkeypatch.setattr("bank_attrition.aws_batch.ensure_model", lambda *args: model)
+    output = aws_online.deploy_version(sm, "image", "a" * 40, {})
+    assert output["estado"] == "Updating"
+    sm.update_endpoint.assert_called_once_with(
+        EndpointName=aws_online.ENDPOINT, EndpointConfigName="online-config"
+    )
+    sm.create_endpoint.assert_not_called()
+    sm.create_endpoint_config.assert_called_once()
+
+
+def test_version_deploy_creates_endpoint(monkeypatch, sm):
+    model = "equipo1-bank-attrition-aaaaaaaaaaaa"
+    monkeypatch.setattr(aws_online, "version_plan", lambda *args: {
+        "operacion": "crear", "modelo": model, "configuracion": "online-config",
+        "configuracion_existe": True,
+    })
+    monkeypatch.setattr("bank_attrition.aws_batch.ensure_model", lambda *args: model)
+    output = aws_online.deploy_version(sm, "image", "a" * 40, {})
+    assert output["estado"] == "Creating"
+    sm.create_endpoint.assert_called_once()
+    sm.update_endpoint.assert_not_called()

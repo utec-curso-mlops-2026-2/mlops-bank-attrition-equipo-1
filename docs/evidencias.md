@@ -36,6 +36,144 @@ Enlaces verificables por requerimiento. Las fechas están en UTC. El servidor ML
 - La programación recurrente es el schedule `equipo1-batch-mensual`: `cron(0 6 1 * ? *)`, America/Lima, estado
   `ENABLED`.
 
+
+## R8 — Validación de inferencia online y latencia
+
+### 1. Despliegue del endpoint
+
+Se implementó un endpoint de inferencia online mediante Amazon SageMaker Serverless, denominado `equipo1-bank-attrition-online`.
+
+El endpoint utiliza el modelo `bank-attrition-churn`, registrado en MLflow, con el alias `champion` y la versión `1`.
+
+**Estado del endpoint:** `InService`.
+
+### 2. Validación funcional
+
+Se realizaron pruebas reales de inferencia utilizando Boto3 y solicitudes en formato JSON.
+
+| Prueba | Resultado esperado | Resultado obtenido | Estado |
+|---|---|---|---|
+| JSON válido | HTTP 200 y predicción | HTTP 200 | Aprobado |
+| JSON inválido | HTTP 422 | HTTP 422 | Aprobado |
+| Modelo registrado | Alias champion | champion, versión 1 | Aprobado |
+| Endpoint activo | InService | InService | Aprobado |
+
+La solicitud válida devolvió una probabilidad de fuga de `0.2137615612` (21.38 %) para el cliente sintético evaluado.
+
+La solicitud inválida permitió verificar las validaciones del contrato de entrada, identificando dos errores:
+
+- Ausencia de la variable obligatoria `EDAD`.
+- Valor no numérico en la variable `ANTIGUEDAD`.
+
+### 3. Medición de latencia
+
+Se ejecutaron 11 solicitudes consecutivas mediante Boto3 contra el endpoint de SageMaker Serverless.
+
+La primera solicitud se analizó por separado debido a su latencia significativamente mayor.
+
+#### 3.1. Resultados por solicitud
+
+| Solicitud | HTTP | Latencia (ms) |
+|---|---|---:|
+| 1 | 200 | 20891.46 |
+| 2 | 200 | 212.47 |
+| 3 | 200 | 214.19 |
+| 4 | 200 | 217.21 |
+| 5 | 200 | 212.13 |
+| 6 | 200 | 214.47 |
+| 7 | 200 | 207.24 |
+| 8 | 200 | 218.16 |
+| 9 | 200 | 212.58 |
+| 10 | 200 | 289.29 |
+| 11 | 200 | 213.84 |
+
+#### 3.2. Indicadores de rendimiento
+
+| Indicador | Resultado |
+|---|---:|
+| Total de solicitudes | 11 |
+| Solicitudes exitosas | 11 |
+| Tasa de errores observada | 0 % |
+| Latencia primera solicitud | 20891.46 ms |
+| Latencia promedio posterior | 221.16 ms |
+| Latencia mediana posterior | 214.02 ms |
+| Latencia P95 posterior | 289.29 ms |
+| Latencia máxima posterior | 289.29 ms |
+
+Los indicadores promedio, mediana, P95 y máxima se calcularon sobre las 10 solicitudes posteriores a la primera.
+
+El percentil P95 se calculó mediante el método de rango más cercano.
+
+### 4. Análisis de resultados
+
+La primera solicitud presentó una latencia de aproximadamente 20.89 segundos, significativamente superior al promedio de 221.16 milisegundos registrado en las 10 solicitudes posteriores.
+
+Este comportamiento es consistente con un posible arranque en frío (*cold start*) de SageMaker Serverless, durante el cual AWS puede necesitar iniciar el entorno de ejecución y cargar el modelo.
+
+Sin embargo, se requiere revisar las métricas de CloudWatch para confirmar esta hipótesis.
+
+Las solicitudes posteriores presentaron tiempos de respuesta entre 207.24 y 289.29 milisegundos.
+
+Es importante precisar que estas mediciones representan la latencia extremo a extremo observada desde el cliente Python mediante Boto3. Incluyen la comunicación con AWS y no corresponden exclusivamente al tiempo de inferencia del modelo.
+
+### 5. Conclusiones
+
+- El endpoint online se encuentra operativo en SageMaker.
+- Las solicitudes válidas generan predicciones correctamente.
+- Las solicitudes inválidas son rechazadas mediante HTTP 422, con mensajes descriptivos.
+- Las 11 solicitudes de la prueba de latencia fueron exitosas.
+- La latencia promedio de las 10 solicitudes posteriores fue de 221.16 ms.
+- Se observó una latencia inicial elevada, compatible con un posible cold start.
+- Los resultados son preliminares debido al tamaño reducido de la muestra y a que no se realizaron pruebas de concurrencia.
+- Se recomienda complementar la evaluación con las métricas `ModelLatency` y `OverheadLatency` de Amazon CloudWatch.
+
+
+### 6. Validación de métricas con Amazon CloudWatch
+
+Se consultaron las métricas oficiales de Amazon SageMaker para el endpoint `equipo1-bank-attrition-online`, en estado `InService`, con variante `AllTraffic`.
+
+Los resultados confirmaron la existencia de tiempos de preparación elevados asociados al arranque en frío del entorno Serverless.
+
+#### 6.1. Resultados de CloudWatch
+
+| Indicador | Resultado |
+|---|---:|
+| Mayor ModelSetupTime | 20,147.80 ms |
+| Mayor OverheadLatency | 20,619.61 ms |
+| ModelLatency en dos solicitudes individuales | 1.77 y 2.05 ms |
+| Invocaciones registradas | 14 |
+| Errores HTTP 4XX registrados | 2 |
+| Errores HTTP 5XX registrados | 0 |
+
+Los errores HTTP 4XX son coherentes con las pruebas de validación de entradas inválidas realizadas durante R8.
+
+#### 6.2. Análisis del cold start
+
+CloudWatch registró tiempos de preparación de recursos (`ModelSetupTime`) de:
+
+- 20,147.80 ms
+- 15,179.44 ms
+- 18,152.42 ms
+
+Asimismo, `OverheadLatency` alcanzó un máximo de 20,619.61 ms.
+
+Estos resultados confirman que se produjeron arranques en frío en el endpoint Serverless.
+
+En contraste, las solicitudes posteriores de la prueba local registraron una latencia promedio extremo a extremo de 221.16 ms.
+
+Las métricas de CloudWatch están agregadas por intervalos de un minuto, por lo que no deben compararse directamente como si todas correspondieran a una misma solicitud individual.
+
+#### 6.3. Conclusión del monitoreo de rendimiento
+
+El endpoint online funciona correctamente y genera predicciones mediante HTTP 200, mientras que las entradas inválidas se rechazan mediante HTTP 422.
+
+La principal limitación de rendimiento identificada es el tiempo de arranque en frío de SageMaker Serverless, que puede superar los 20 segundos.
+
+Las solicitudes consecutivas posteriores presentan una latencia considerablemente menor.
+
+Esta evidencia permite caracterizar el rendimiento inicial del servicio y establecer una referencia para futuras mejoras de infraestructura y monitoreo.
+
+
 ## R9 · Data drift (paso del batch)
 Reporte `monitoring/202408/drift_202408_20261124_v1.json`:
 - PSI del score: **0,0007, estable**.

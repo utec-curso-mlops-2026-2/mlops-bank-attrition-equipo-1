@@ -1,8 +1,8 @@
 name: Despliegue (R6 CD)
 
 # R7: imagen ECR -> SageMaker Batch Pipeline + Scheduler; prueba batch opcional.
-# R8: comprobar endpoint y probar API. Crear endpoint solo bajo solicitud manual.
-# IMPORTANTE: aws_online.py utiliza un Model fijo y no actualiza endpoints existentes.
+# R8: en push a master, crear o actualizar endpoint con la imagen del commit; probar API.
+# Despliegue manual opt-in; configuraciones inmutables por commit y modelo compartido con R7.
 on:
   push:
     branches: [master]
@@ -13,7 +13,7 @@ on:
         type: boolean
         default: true
       deploy_online:
-        description: Crear endpoint online si no existe (recurso facturable)
+        description: Crear o actualizar endpoint online en ejecuciones manuales (recurso facturable)
         type: boolean
         default: false
 
@@ -145,8 +145,43 @@ jobs:
             echo "### Batch desplegado"
             echo '```json'; cat outputs-deploy.json; echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  test-batch:
+    name: Prueba posterior batch
+    needs: deploy-batch
+    if: github.event_name == 'push' || inputs.run_batch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SAGEMAKER_ROLE_ARN: ${{ vars.SAGEMAKER_ROLE_ARN }}
+      MLOPS_DATA_BUCKET: ${{ vars.MLOPS_DATA_BUCKET }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+      MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            pyproject.toml
+      - run: python -m pip install -e .
+      - name: Credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-cd-test-batch-${{ github.run_id }}
       - name: Prueba posterior (pipeline completo)
-        if: github.event_name == 'push' || inputs.run_batch
         run: |
           python -m bank_attrition.aws_batch run --wait | tee outputs-run.json
           {
@@ -156,14 +191,20 @@ jobs:
           test "$(jq -r .status outputs-run.json)" = "Succeeded"
 
   online:
-    name: R8 - Verificar endpoint y prueba online
-    needs: tests
+    name: R8 - Desplegar y probar endpoint online
+    needs: [image, deploy-batch]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
     permissions:
       contents: read
       id-token: write
+    env:
+      SAGEMAKER_ROLE_ARN: ${{ vars.SAGEMAKER_ROLE_ARN }}
+      MLOPS_DATA_BUCKET: ${{ vars.MLOPS_DATA_BUCKET }}
+      MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+      MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+      MLFLOW_TRACKING_USERNAME: ${{ vars.MLFLOW_TRACKING_USERNAME }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -183,33 +224,25 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
           role-session-name: gha-cd-online-${{ github.run_id }}
-      - name: Consultar o crear endpoint solo con autorización manual
+      - name: Desplegar o actualizar endpoint R8
         id: check
         env:
+          IMAGE_URI: ${{ needs.image.outputs.image_uri }}
           DEPLOY_ONLINE: ${{ inputs.deploy_online || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          python -m bank_attrition.aws_online status | tee online-status.json
-          state=$(python -c 'import json; print(json.load(open("online-status.json"))["status"])')
-          if [ "$state" = "NotFound" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DEPLOY_ONLINE" = "true" ]; then
-              python -m bank_attrition.aws_online plan
-              python -m bank_attrition.aws_online deploy
-              state="Creating"
-            else
-              echo "El endpoint no existe: no se crea automáticamente."
-              echo "ready=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          if [ "$state" = "Creating" ] || [ "$state" = "Updating" ]; then
+          # Push a master: CD online obligatorio. Manual: solo desplegar con opt-in.
+          if [ "$EVENT_NAME" = "push" ] || [ "$DEPLOY_ONLINE" = "true" ]; then
+            python -m bank_attrition.aws_online plan-version --image-uri "$IMAGE_URI" --git-sha "$GITHUB_SHA" \
+              | tee online-plan.json
+            python -m bank_attrition.aws_online deploy-version --image-uri "$IMAGE_URI" --git-sha "$GITHUB_SHA" \
+              | tee online-deploy.json
             aws sagemaker wait endpoint-in-service --endpoint-name equipo1-bank-attrition-online
-            state="InService"
+          else
+            echo 'Ejecucion manual sin despliegue: se verifica el endpoint actual.'
           fi
-          if [ "$state" != "InService" ]; then
-            echo "::error::Estado no apto para probar: $state"
-            exit 1
-          fi
+          python -m bank_attrition.aws_online status | tee online-status.json
+          test "$(jq -r .status online-status.json)" = "InService"
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Prueba online valida (HTTP 200)
         if: steps.check.outputs.ready == 'true'
