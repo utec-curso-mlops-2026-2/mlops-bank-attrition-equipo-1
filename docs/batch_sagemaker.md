@@ -83,3 +83,21 @@ En la consola: **SageMaker AI → Pipelines → equipo1-bank-attrition-batch** (
 
 ## Evidencias
 Ver [evidencias.md](evidencias.md).
+
+
+## Validación final de CI/CD (R6/R7)
+
+El despliegue automático del pipeline batch se validó exitosamente mediante GitHub Actions tras integrar los cambios a `master`.
+
+Se verificó el flujo completo:
+
+- **CI:** ejecución satisfactoria de Ruff y Pytest.
+- **Amazon ECR:** publicación de la imagen Docker versionada por commit.
+- **SageMaker:** despliegue del Model y actualización del Pipeline batch.
+- **EventBridge Scheduler:** configuración de la programación mensual.
+- **Prueba posterior al despliegue:** ejecución completa del pipeline Prepare → Batch Transform → Publish.
+- **Resultados:** generación de predicciones, segmentos de riesgo y reportes PSI en Amazon S3 y MLflow.
+
+El mismo workflow `cd.yml` incorpora el despliegue del endpoint online de R8, documentado en [cicd.md](cicd.md).
+
+Las evidencias de ejecución se encuentran en [evidencias.md](evidencias.md).

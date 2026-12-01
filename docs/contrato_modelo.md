@@ -1,3 +1,4 @@
+
 # Contrato del modelo (para batch y API: R7, R8)
 
 - **Registry**: `bank-attrition-churn`; cargar siempre por alias: `models:/bank-attrition-churn@champion`.
@@ -9,18 +10,39 @@
 - **Salida**: DataFrame con la columna `probabilidad_fuga` (float en [0, 1]).
 - **Decil/segmento**: `bank_attrition.metrics.assign_decile(score)` (1 = menor riesgo, 10 = mayor).
 - **Versión**: `mlflow.MlflowClient().get_model_version_by_alias(name, "champion").version` para reportarla en cada salida.
-- **Errores**: columnas faltantes o con tipo inválido hacen fallar `predict` con un mensaje de esquema; la API debe validar antes y responder 4xx.
+- **Errores**: columnas faltantes o con tipo inválido hacen fallar `predict` con un mensaje de esquema; la API valida antes y responde HTTP 422.
 
 ```python
+import os
 import mlflow
+
 mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
 model = mlflow.pyfunc.load_model("models:/bank-attrition-churn@champion")
 scores = model.predict(features_df)["probabilidad_fuga"]
 ```
+
 El entorno del modelo (`requirements.txt`/`conda.yaml`) se guarda junto al artefacto; instalar `mlflow==3.18.0` en batch/API.
 
-## Implementación de referencia (batch)
-`bank_attrition.score` ya aplica este contrato de punta a punta y es el núcleo del batch de R7:
-`resolve_model` (alias → versión, `feature_spec` y columnas de entrada), `build_model_input` (falla con `ValueError`
-si falta alguna columna, en vez de imputarla en silencio) y `score_table` (probabilidad, decil, segmento, ordenado).
-La API (R8) puede reutilizar `resolve_model` y `build_model_input` para garantizar el mismo tratamiento online.
+## Implementación de referencia (batch R7)
+
+`bank_attrition.score` aplica este contrato de punta a punta y es el núcleo del batch de R7:
+
+- `resolve_model`: resuelve el alias de MLflow a una versión, recupera `feature_spec` y las columnas de entrada.
+- `build_model_input`: verifica las columnas requeridas y falla con `ValueError` cuando falta alguna.
+- `score_table`: genera probabilidades, deciles y segmentos de riesgo, ordenando los resultados.
+
+El procesamiento utiliza las mismas definiciones de variables y transformaciones almacenadas con el modelo registrado.
+
+## Implementación online (R8)
+
+El endpoint `equipo1-bank-attrition-online` se encuentra desplegado en **Amazon SageMaker Serverless**, utilizando el modelo `bank-attrition-churn` mediante el alias `champion`.
+
+- **Entrada:** solicitud JSON con las variables requeridas por el modelo.
+- **Salida:** probabilidad de fuga y versión del modelo utilizado.
+- **Validación:** HTTP 200 para solicitudes válidas y HTTP 422 para entradas incorrectas.
+- **Consistencia:** utiliza el contrato y preprocesamiento del modelo registrado en MLflow, manteniendo compatibilidad con R7.
+- **Despliegue:** automatizado y versionado mediante GitHub Actions (`cd.yml`).
+
+La inferencia online fue validada mediante pruebas funcionales y de manejo de errores.
+
+Para ejemplos de solicitudes y respuestas, consultar [`examples/`](../examples/). Las evidencias se encuentran en [evidencias.md](evidencias.md).
