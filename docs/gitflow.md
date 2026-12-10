@@ -51,7 +51,7 @@ Se implementó la estrategia GitFlow mediante las ramas `master`, `develop` y `f
 - **Protección:** dos aprobaciones y ejecución satisfactoria del CI antes de integrar los Pull Requests.
 - **Trazabilidad:** commits, revisiones y resultados de pruebas registrados en GitHub.
 
-### Flujo de integración
+### Flujo de integración Mlops
 
 ```text
 feature/* → Pull Request → develop
